@@ -27,6 +27,27 @@
 
 ### Changed
 
+- Text shaping runs on harfrust and glyph outlines, bounds and advances come
+  from skrifa, replacing rustybuzz and ttf-parser. ironpress now parses fonts
+  with the same fontations stack resvg uses, with the goal of one copy of it in
+  the dependency tree once subsetter follows (see typst/subsetter#38). Shaping
+  and metrics are unchanged on the parity corpus; the only byte-level
+  difference is that Type 3 glyph outlines no longer repeat the contour's
+  closing segment before `h`.
+- HTML parsing feeds html5ever into an in-crate tree sink instead of
+  `markup5ever_rcdom`. The DOM handed to layout is unchanged (checked against
+  rcdom on every HTML file in the repository); the unofficial rcdom crate is
+  gone and html5ever moves to 0.40.
+- Dependency refresh: lightningcss 1.0.0-alpha.72 (with cssparser 0.37,
+  cssparser-color 0.5 and parcel_selectors 0.28.3), resvg 0.48 and fontdb 0.24,
+  sha2 0.11, lru 0.19, and the ureq pin moved to 3.4.2. Output is unchanged;
+  the resvg bump adds a second fontations stack to the dependency tree until
+  subsetter moves to skrifa 0.44 or later.
+- Python binding: pyo3 0.30 drops Python 3.8 (end of life since October 2024).
+  The wheel is built against the abi3-py39 stable ABI and requires Python 3.9
+  or later.
+- Ruby binding: magnus 0.9 drops Ruby 3.0 (end of life since April 2024). The
+  gem requires Ruby 3.1 or later.
 - A background image repeated on several pages, or several times on one page,
   is embedded once. Each paint used to embed and encode its own copy: a
   frame background on three pages took three times the work and the space.

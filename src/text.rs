@@ -798,15 +798,15 @@ fn shaped_width(
             all_glyphs_found: true,
         });
     }
-    let (shaped, scale) = shape_glyph_buffer(
+    let (buffer, scale) = shape_glyph_buffer(
         text,
         font_size,
         font,
         shaping,
         TextShapingDirection::Horizontal,
     )?;
-    let infos = shaped.glyph_infos();
-    let positions = shaped.glyph_positions();
+    let infos = buffer.glyph_infos();
+    let positions = buffer.glyph_positions();
     if infos.len() != positions.len() {
         return None;
     }
@@ -855,27 +855,28 @@ enum TextShapingDirection {
     Vertical,
 }
 
-/// Runs rustybuzz over `text`; returns the glyphs and the font-unit-to-point
-/// scale. Callers decide how much per-glyph detail to derive from them.
+/// Runs harfrust over `text`; returns the shaped buffer and the
+/// font-unit-to-point scale. Callers decide how much per-glyph detail to
+/// derive from them.
 fn shape_glyph_buffer(
     text: &str,
     font_size: f32,
     font: &TtfFont,
     shaping: TextShaping,
     direction: TextShapingDirection,
-) -> Option<(rustybuzz::GlyphBuffer, f32)> {
+) -> Option<(harfrust::Buffer, f32)> {
     let shaping_face = font.shaping.as_ref()?;
-    let face = shaping_face.face();
+    let face = shaping_face.font();
     let scale = font.adjusted_font_size(font_size) / (face.units_per_em() as f32).max(1.0);
 
-    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    let mut buffer = harfrust::Buffer::new();
     buffer.push_str(text);
     buffer.guess_segment_properties();
     if matches!(direction, TextShapingDirection::Vertical) {
-        // HarfBuzz/Rustybuzz enables vertical OpenType features for TTB. This
+        // HarfBuzz/harfrust enables vertical OpenType features for TTB. This
         // also obtains per-glyph vertical advances and origins from `vmtx` and
         // `VORG` rather than approximating them with horizontal metrics.
-        buffer.set_direction(rustybuzz::Direction::TopToBottom);
+        buffer.set_direction(harfrust::Direction::TopToBottom);
     }
 
     let mut features = Vec::new();
@@ -884,19 +885,16 @@ fn shape_glyph_buffer(
         // standard and contextual ligatures while leaving pair positioning to
         // the independently-controlled `font-kerning` property.
         features.extend([
-            rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"liga"), 0, ..),
-            rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"clig"), 0, ..),
+            harfrust::Feature::new(harfrust::Tag::new(b"liga"), 0, ..),
+            harfrust::Feature::new(harfrust::Tag::new(b"clig"), 0, ..),
         ]);
     }
     if !shaping.kerning {
-        features.push(rustybuzz::Feature::new(
-            rustybuzz::ttf_parser::Tag::from_bytes(b"kern"),
-            0,
-            ..,
-        ));
+        features.push(harfrust::Feature::new(harfrust::Tag::new(b"kern"), 0, ..));
     }
 
-    Some((shaping_face.shape(&features, buffer), scale))
+    shaping_face.shape(&features, &mut buffer).ok()?;
+    Some((buffer, scale))
 }
 
 /// Rounds a shaped advance or offset the way every shaped glyph stores it
@@ -914,9 +912,9 @@ fn shape_text_glyphs(
     if text.is_empty() {
         return Some(Vec::new());
     }
-    let (shaped, scale) = shape_glyph_buffer(text, font_size, font, shaping, direction)?;
-    let infos = shaped.glyph_infos();
-    let positions = shaped.glyph_positions();
+    let (buffer, scale) = shape_glyph_buffer(text, font_size, font, shaping, direction)?;
+    let infos = buffer.glyph_infos();
+    let positions = buffer.glyph_positions();
     if infos.len() != positions.len() {
         return None;
     }
@@ -1332,7 +1330,7 @@ mod tests {
 
     #[test]
     fn shape_text_with_font_returns_none_for_invalid_font_data() {
-        let font = make_stub_font(); // data is Vec::new(), rustybuzz can't parse it
+        let font = make_stub_font(); // data is Vec::new(), harfrust can't parse it
         assert!(shape_text_with_font("hello", 12.0, &font, TextShaping::default()).is_none());
     }
 

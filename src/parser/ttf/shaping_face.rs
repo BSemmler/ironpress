@@ -1,109 +1,89 @@
 //! The shaping view a parsed font owns over its own bytes.
-//!
-//! `rustybuzz::Face` borrows the font buffer it was built from, so keeping a
-//! face alive means keeping that buffer alive. Storing the two together in one
-//! value is what lets a parsed font hold its face outright, instead of a
-//! process-wide table handing out faces over a buffer nothing owns.
 
 use std::fmt;
 use std::sync::{Arc, RwLock};
-
-use self_cell::self_cell;
-
-/// The shaping tables rustybuzz derives from a font's bytes.
-type Face<'a> = rustybuzz::Face<'a>;
-
-self_cell!(
-    /// A `rustybuzz::Face` together with the buffer it reads.
-    ///
-    /// Building a face parses the font's shaping tables. Layout shapes every
-    /// run at least twice — once to measure, again to paint — so deriving the
-    /// face per run is the dominant cost of text. Deriving it once with the
-    /// font removes that cost without any lifetime extension: the face lives
-    /// exactly as long as this value, and this value's owner keeps its bytes.
-    struct FaceCell {
-        owner: Arc<Vec<u8>>,
-
-        #[covariant]
-        dependent: Face,
-    }
-);
 
 /// Shape plans kept per face. A face sees only a handful of direction, script,
 /// language and feature combinations, so this stays small; the cap only guards
 /// against unusual documents.
 const MAX_CACHED_PLANS: usize = 32;
 
-/// The shaping tables for one face, plus the shape plans built for it.
+/// A `harfrust::Font` built over a parsed font's bytes, plus the shape plans
+/// built for it.
 ///
-/// Building a `rustybuzz::ShapePlan` resolves the face's OpenType features for a
-/// script and language, and `rustybuzz::shape` does that afresh on every call. A
-/// document shapes thousands of runs in the same few configurations, so the plan
-/// is built once per configuration and reused. Plans live with their face, so a
-/// plan can never be applied to a different face.
+/// Building the font parses its shaping tables and harfrust caches the layout
+/// data inside it, so shaping a run only wraps it in a `ShaperFont`. Layout
+/// shapes every run at least twice — once to measure, again to paint — which
+/// is why the parsed font keeps this value instead of rebuilding it per run.
+///
+/// Shaping without a plan makes harfrust compile one on every call, resolving
+/// the face's OpenType features and lookups for the run's direction, script,
+/// language and user features. A document shapes thousands of runs in the same
+/// few configurations, so each plan is built once and reused. Plans live with
+/// their face, so a plan can never be applied to a different face.
 pub(crate) struct ShapingFace {
-    cell: FaceCell,
-    plans: RwLock<Vec<(PlanKey, Arc<rustybuzz::ShapePlan>)>>,
+    font: harfrust::Font,
+    bytes: usize,
+    plans: RwLock<Vec<(PlanKey, Arc<harfrust::ShapePlan>)>>,
 }
 
 /// Everything a shape plan depends on besides the face
 #[derive(PartialEq)]
 struct PlanKey {
-    direction: rustybuzz::Direction,
-    script: rustybuzz::Script,
-    language: Option<rustybuzz::Language>,
-    features: Vec<rustybuzz::Feature>,
+    direction: harfrust::Direction,
+    script: Option<harfrust::Script>,
+    language: Option<harfrust::Language>,
+    features: Vec<harfrust::Feature>,
 }
 
 impl ShapingFace {
-    /// Build the shaping face for `face_index` within `data`.
+    /// Build the shaping font for `face_index` within `data`.
     ///
-    /// `None` means rustybuzz rejected the bytes. Shaping then declines the run
-    /// rather than substituting another face, which is the same outcome a
-    /// failed `Face::from_slice` produced when each run built its own face.
+    /// `None` means harfrust rejected the bytes. Shaping then declines the run
+    /// rather than substituting another face.
     pub(crate) fn parse(data: Arc<Vec<u8>>, face_index: u32) -> Option<Self> {
-        let cell = FaceCell::try_new(data, |data| {
-            rustybuzz::Face::from_slice(data.as_slice(), face_index).ok_or(())
-        })
-        .ok()?;
+        let bytes = data.len();
+        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = data;
+        let font = harfrust::Font::new(blob, face_index)?;
         Some(Self {
-            cell,
+            font,
+            bytes,
             plans: RwLock::default(),
         })
     }
 
-    /// The shaping face, borrowed for as long as this value lives.
-    pub(crate) fn face(&self) -> &rustybuzz::Face<'_> {
-        self.cell.borrow_dependent()
+    /// The shaping font.
+    pub(crate) fn font(&self) -> &harfrust::Font {
+        &self.font
     }
 
-    /// Shapes `buffer` exactly as `rustybuzz::shape` would, reusing this face's
-    /// plan for the buffer's direction, script, language and `features`.
+    /// Shapes `buffer` exactly as `harfrust::shape` would without a plan,
+    /// reusing this face's plan for the buffer's direction, script, language
+    /// and `features`.
     pub(crate) fn shape(
         &self,
-        features: &[rustybuzz::Feature],
-        mut buffer: rustybuzz::UnicodeBuffer,
-    ) -> rustybuzz::GlyphBuffer {
-        buffer.guess_segment_properties();
-        let script = buffer.script();
-        // `UnicodeBuffer::script` reports an unset script as UNKNOWN, but a plan
-        // built for UNKNOWN is not the plan `shape` builds for no script, so
-        // leave that rare case uncached
-        if script == rustybuzz::script::UNKNOWN {
-            return rustybuzz::shape(self.face(), features, buffer);
+        features: &[harfrust::Feature],
+        buffer: &mut harfrust::Buffer,
+    ) -> Result<(), harfrust::ShapeError> {
+        let shaper = harfrust::ShaperFont::new(&self.font);
+        let options = harfrust::ShapeOptions::new().features(features);
+        let direction = buffer.direction();
+        // harfrust cannot plan for an unset direction and reports it as an
+        // error; let it do so rather than building a plan here
+        if direction == harfrust::Direction::Invalid {
+            return harfrust::shape(&shaper, buffer, options);
         }
-        let key = PlanKey {
-            direction: buffer.direction(),
-            script,
-            language: buffer.language(),
+        let plan = self.plan(PlanKey {
+            direction,
+            script: buffer.script(),
+            language: buffer.language().cloned(),
             features: features.to_vec(),
-        };
-        let plan = self.plan(key);
-        rustybuzz::shape_with_plan(self.face(), &plan, buffer)
+        });
+        harfrust::shape(&shaper, buffer, options.plan(Some(&plan)))
     }
 
-    fn plan(&self, key: PlanKey) -> Arc<rustybuzz::ShapePlan> {
-        let cached = |plans: &[(PlanKey, Arc<rustybuzz::ShapePlan>)], key: &PlanKey| {
+    fn plan(&self, key: PlanKey) -> Arc<harfrust::ShapePlan> {
+        let cached = |plans: &[(PlanKey, Arc<harfrust::ShapePlan>)], key: &PlanKey| {
             plans
                 .iter()
                 .find(|(k, _)| k == key)
@@ -112,10 +92,11 @@ impl ShapingFace {
         if let Some(plan) = cached(&self.plans.read().unwrap_or_else(|e| e.into_inner()), &key) {
             return plan;
         }
-        let plan = Arc::new(rustybuzz::ShapePlan::new(
-            self.face(),
+        // The same construction `harfrust::shape` performs when given no plan
+        let plan = Arc::new(harfrust::ShapePlan::new(
+            &self.font,
             key.direction,
-            Some(key.script),
+            key.script,
             key.language.as_ref(),
             &key.features,
         ));
@@ -132,12 +113,96 @@ impl ShapingFace {
 }
 
 impl fmt::Debug for ShapingFace {
-    /// `rustybuzz::Face` is not `Debug`, and dumping its parsed tables would
-    /// bury the surrounding font. The buffer size is the part that identifies
-    /// which face a font is carrying.
+    /// Dumping the parsed tables would bury the surrounding font. The buffer
+    /// size is the part that identifies which face a font is carrying.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShapingFace")
-            .field("bytes", &self.cell.borrow_owner().len())
+            .field("bytes", &self.bytes)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ShapingFace;
+    use std::sync::Arc;
+
+    fn liberation_sans() -> ShapingFace {
+        let bytes = include_bytes!("../../../assets/LiberationSans-Regular.ttf").to_vec();
+        ShapingFace::parse(Arc::new(bytes), 0).expect("Liberation Sans parses")
+    }
+
+    type Shaped = Vec<(u32, u32, i32, i32, i32, i32)>;
+
+    fn buffer(text: &str, direction: Option<harfrust::Direction>) -> harfrust::Buffer {
+        let mut buffer = harfrust::Buffer::new();
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        if let Some(direction) = direction {
+            buffer.set_direction(direction);
+        }
+        buffer
+    }
+
+    fn glyphs(buffer: &harfrust::Buffer) -> Shaped {
+        buffer
+            .glyph_infos()
+            .iter()
+            .zip(buffer.glyph_positions())
+            .map(|(info, pos)| {
+                (
+                    info.glyph_id,
+                    info.cluster,
+                    pos.x_advance,
+                    pos.y_advance,
+                    pos.x_offset,
+                    pos.y_offset,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cached_plans_shape_exactly_like_unplanned_shaping() {
+        let face = liberation_sans();
+        let no_ligatures = [
+            harfrust::Feature::new(harfrust::Tag::new(b"liga"), 0, ..),
+            harfrust::Feature::new(harfrust::Tag::new(b"clig"), 0, ..),
+        ];
+        let no_kerning = [harfrust::Feature::new(harfrust::Tag::new(b"kern"), 0, ..)];
+        let cases: [(&str, &[harfrust::Feature], Option<harfrust::Direction>); 6] = [
+            ("Hello", &[], None),
+            ("fi ffl Wave AV To", &[], None),
+            ("fi ffl Wave AV To", &no_ligatures, None),
+            ("AV To", &no_kerning, None),
+            ("שלום עולם", &[], None),
+            ("AB", &[], Some(harfrust::Direction::TopToBottom)),
+        ];
+        // Twice over, so the second pass shapes with plans from the cache
+        for _ in 0..2 {
+            for (text, features, direction) in cases {
+                let mut expected = buffer(text, direction);
+                let shaper = harfrust::ShaperFont::new(face.font());
+                let options = harfrust::ShapeOptions::new().features(features);
+                harfrust::shape(&shaper, &mut expected, options).expect("shapes");
+
+                let mut actual = buffer(text, direction);
+                face.shape(features, &mut actual).expect("shapes");
+
+                assert_eq!(glyphs(&actual), glyphs(&expected), "{text:?}");
+            }
+        }
+        // One plan per distinct direction, script and feature combination
+        let plans = face.plans.read().expect("lock").len();
+        assert_eq!(plans, 5);
+    }
+
+    #[test]
+    fn an_unset_direction_is_an_error_not_a_cached_plan() {
+        let face = liberation_sans();
+        let mut buffer = harfrust::Buffer::new();
+        buffer.push_str("Hello");
+        assert!(face.shape(&[], &mut buffer).is_err());
+        assert!(face.plans.read().expect("lock").is_empty());
     }
 }
