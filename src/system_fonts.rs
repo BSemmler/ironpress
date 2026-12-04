@@ -208,24 +208,26 @@ fn has_exact_variant(
         || fonts.contains_key(&exact_font_variant_key(family, bold, italic))
 }
 
+/// Finds the face for `family`, trying in order: the lowercase variant key, the
+/// lowercase regular key, then the same two with the family's case preserved.
+///
+/// Each key is built only if the previous one missed. Layout calls this for
+/// every measured word, and the first key almost always matches.
 pub(crate) fn find_font<'a>(
     fonts: &'a HashMap<String, TtfFont>,
     family: &str,
     bold: bool,
     italic: bool,
 ) -> Option<(&'a str, &'a TtfFont)> {
-    let candidates = [
-        font_variant_key(family, bold, italic),
-        font_variant_key(family, false, false),
-        exact_font_variant_key(family, bold, italic),
-        exact_font_variant_key(family, false, false),
-    ];
-
-    candidates.into_iter().find_map(|key| {
+    let lookup = |key: String| {
         fonts
             .get_key_value(&key)
             .map(|(name, font)| (name.as_str(), font))
-    })
+    };
+    lookup(font_variant_key(family, bold, italic))
+        .or_else(|| lookup(font_variant_key(family, false, false)))
+        .or_else(|| lookup(exact_font_variant_key(family, bold, italic)))
+        .or_else(|| lookup(exact_font_variant_key(family, false, false)))
 }
 
 #[cfg(test)]
@@ -984,6 +986,55 @@ mod tests {
         fonts.insert("arial__italic".to_string(), stub_font("Arial Italic"));
         let (key, _) = find_font(&fonts, "Arial", false, true).unwrap();
         assert_eq!(key, "arial__italic");
+    }
+
+    #[test]
+    fn find_font_falls_back_to_the_regular_face() {
+        let mut fonts = HashMap::new();
+        fonts.insert("arial".to_string(), stub_font("Arial"));
+        let (key, _) = find_font(&fonts, "Arial", true, true).unwrap();
+        assert_eq!(key, "arial");
+    }
+
+    #[test]
+    fn find_font_prefers_the_variant_over_the_regular_face() {
+        let mut fonts = HashMap::new();
+        fonts.insert("arial".to_string(), stub_font("Arial"));
+        fonts.insert("arial__bold".to_string(), stub_font("Arial Bold"));
+        let (key, _) = find_font(&fonts, "Arial", true, false).unwrap();
+        assert_eq!(key, "arial__bold");
+    }
+
+    #[test]
+    fn find_font_matches_a_case_preserving_key() {
+        let mut fonts = HashMap::new();
+        fonts.insert("MyFace__bold".to_string(), stub_font("MyFace Bold"));
+        let (key, _) = find_font(&fonts, " MyFace ", true, false).unwrap();
+        assert_eq!(key, "MyFace__bold");
+    }
+
+    #[test]
+    fn find_font_tries_lowercase_keys_before_case_preserving_keys() {
+        // A lowercase regular face beats a case-preserved variant.
+        let mut fonts = HashMap::new();
+        fonts.insert("myface".to_string(), stub_font("MyFace"));
+        fonts.insert("MyFace__bold".to_string(), stub_font("MyFace Bold"));
+        let (key, _) = find_font(&fonts, "MyFace", true, false).unwrap();
+        assert_eq!(key, "myface");
+
+        // Among case-preserved keys, the variant beats the regular face.
+        let mut fonts = HashMap::new();
+        fonts.insert("MyFace".to_string(), stub_font("MyFace"));
+        fonts.insert("MyFace__bold".to_string(), stub_font("MyFace Bold"));
+        let (key, _) = find_font(&fonts, "MyFace", true, false).unwrap();
+        assert_eq!(key, "MyFace__bold");
+    }
+
+    #[test]
+    fn find_font_returns_none_without_a_matching_face() {
+        let mut fonts = HashMap::new();
+        fonts.insert("arial".to_string(), stub_font("Arial"));
+        assert!(find_font(&fonts, "Verdana", false, false).is_none());
     }
 
     #[test]
