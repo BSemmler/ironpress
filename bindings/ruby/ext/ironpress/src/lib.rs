@@ -210,7 +210,7 @@ impl NativeConverter {
         image_cache: &NativeImageCache,
     ) -> Result<Vec<u8>, Error> {
         self.converter
-            .convert_with_image_cache(html, &mut image_cache.borrow_mut(ruby)?)
+            .convert_with_image_cache(html, &mut *image_cache.borrow_mut(ruby)?)
             .map_err(|error| Error::new(ruby.exception_runtime_error(), error.to_string()))
     }
 
@@ -221,7 +221,7 @@ impl NativeConverter {
         image_cache: &NativeImageCache,
     ) -> Result<Vec<u8>, Error> {
         self.converter
-            .convert_markdown_with_image_cache(markdown, &mut image_cache.borrow_mut(ruby)?)
+            .convert_markdown_with_image_cache(markdown, &mut *image_cache.borrow_mut(ruby)?)
             .map_err(|error| Error::new(ruby.exception_runtime_error(), error.to_string()))
     }
 
