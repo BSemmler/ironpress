@@ -802,22 +802,30 @@ fn is_proper_table_child(role: Option<TableBoxRole>) -> bool {
 }
 
 fn table_box_role(el: &ElementNode, style: &ComputedStyle) -> Option<TableBoxRole> {
+    table_box_role_from_element(el).or_else(|| table_box_role_from_display(style))
+}
+
+/// The role an anonymous box or a table element's tag fixes, whatever its
+/// style. `None` means the role depends on the computed `display`.
+fn table_box_role_from_element(el: &ElementNode) -> Option<TableBoxRole> {
     if let Some(role) = anonymous_table_box_role(el) {
         return Some(role);
     }
     match el.tag {
-        HtmlTag::Table => return Some(TableBoxRole::Table),
-        HtmlTag::Caption => return Some(TableBoxRole::Caption),
-        HtmlTag::Colgroup => return Some(TableBoxRole::ColumnGroup),
-        HtmlTag::Col => return Some(TableBoxRole::Column),
-        HtmlTag::Thead => return Some(TableBoxRole::HeaderGroup),
-        HtmlTag::Tbody => return Some(TableBoxRole::RowGroup),
-        HtmlTag::Tfoot => return Some(TableBoxRole::FooterGroup),
-        HtmlTag::Tr => return Some(TableBoxRole::Row),
-        HtmlTag::Td | HtmlTag::Th => return Some(TableBoxRole::Cell),
-        _ => {}
+        HtmlTag::Table => Some(TableBoxRole::Table),
+        HtmlTag::Caption => Some(TableBoxRole::Caption),
+        HtmlTag::Colgroup => Some(TableBoxRole::ColumnGroup),
+        HtmlTag::Col => Some(TableBoxRole::Column),
+        HtmlTag::Thead => Some(TableBoxRole::HeaderGroup),
+        HtmlTag::Tbody => Some(TableBoxRole::RowGroup),
+        HtmlTag::Tfoot => Some(TableBoxRole::FooterGroup),
+        HtmlTag::Tr => Some(TableBoxRole::Row),
+        HtmlTag::Td | HtmlTag::Th => Some(TableBoxRole::Cell),
+        _ => None,
     }
+}
 
+fn table_box_role_from_display(style: &ComputedStyle) -> Option<TableBoxRole> {
     match style.display {
         Display::Table | Display::InlineTable => Some(TableBoxRole::Table),
         Display::TableCaption => Some(TableBoxRole::Caption),
@@ -852,6 +860,44 @@ fn table_child_role(
     (child_style, role)
 }
 
+/// The role [`table_child_role`] returns, computing the child's style only when
+/// the role depends on its `display`.
+///
+/// Table elements and anonymous boxes have a role fixed by their tag, so most
+/// children of a table, row group or row need no style at all here. Layout
+/// asks for these roles in every pass over every row, which made the discarded
+/// styles a large share of table layout.
+fn table_child_role_only(
+    child_el: &ElementNode,
+    parent_style: &ComputedStyle,
+    rules: &[CssRule],
+    ancestors: &[AncestorInfo],
+    child_index: usize,
+    sibling_count: usize,
+) -> Option<TableBoxRole> {
+    let full_role = || {
+        table_child_role(
+            child_el,
+            parent_style,
+            rules,
+            ancestors,
+            child_index,
+            sibling_count,
+        )
+        .1
+    };
+    if style_reuse::disabled() {
+        return full_role();
+    }
+    match table_box_role_from_element(child_el) {
+        Some(role) => {
+            debug_assert_eq!(Some(role), full_role(), "role fixed by the element");
+            Some(role)
+        }
+        None => full_role(),
+    }
+}
+
 fn row_child_is_table_cell(
     child_el: &ElementNode,
     row_style: &ComputedStyle,
@@ -860,15 +906,105 @@ fn row_child_is_table_cell(
     child_index: usize,
     sibling_count: usize,
 ) -> bool {
-    let (_, role) = table_child_role(
+    table_child_role_only(
         child_el,
         row_style,
         rules,
         row_ancestors,
         child_index,
         sibling_count,
-    );
-    role.is_none_or(|role| role == TableBoxRole::Cell)
+    )
+    .is_none_or(|role| role == TableBoxRole::Cell)
+}
+
+/// The style of the row group (`thead`, `tbody`, `tfoot`) the current row
+/// belongs to, kept for the rows after it in one pass over the table's rows.
+///
+/// A row group's style depends only on the group element, the table's style,
+/// and the group's position among the table's children. Those are the same for
+/// every row of the group, and a group's rows are contiguous, so keeping the
+/// last group's style computes it once per group instead of once per row.
+#[derive(Default)]
+struct RowGroupStyle {
+    /// The group's index among the table's children, the sibling count it was
+    /// computed with, and its style.
+    current: Option<(usize, usize, ComputedStyle)>,
+}
+
+impl RowGroupStyle {
+    /// The style of `group`, or `None` for a row outside any row group.
+    fn for_row(
+        &mut self,
+        group: Option<&ElementNode>,
+        table_style: &ComputedStyle,
+        rules: &[CssRule],
+        table_ancestors: &[AncestorInfo],
+        child_index: usize,
+        sibling_count: usize,
+    ) -> Option<&ComputedStyle> {
+        let group = group?;
+        let compute = || {
+            compute_column_style(
+                group,
+                table_style,
+                rules,
+                table_ancestors,
+                child_index,
+                sibling_count,
+            )
+        };
+        let reusable = !style_reuse::disabled()
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|(index, count, _)| (*index, *count) == (child_index, sibling_count));
+        if reusable {
+            #[cfg(debug_assertions)]
+            if let Some((_, _, style)) = &self.current {
+                debug_assert_eq!(
+                    format!("{style:?}"),
+                    format!("{:?}", compute()),
+                    "reused row group style"
+                );
+            }
+        } else {
+            self.current = Some((child_index, sibling_count, compute()));
+        }
+        self.current.as_ref().map(|(_, _, style)| style)
+    }
+}
+
+/// A switch for tests to turn style reuse off, so they can compare output with
+/// and without it. Reuse is always on outside tests.
+mod style_reuse {
+    #[cfg(test)]
+    thread_local! {
+        static DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn disabled() -> bool {
+        DISABLED.with(std::cell::Cell::get)
+    }
+
+    #[cfg(not(test))]
+    pub(super) const fn disabled() -> bool {
+        false
+    }
+
+    /// Runs `f` with style reuse turned off on this thread.
+    #[cfg(test)]
+    pub(super) fn without<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                DISABLED.with(|disabled| disabled.set(false));
+            }
+        }
+        DISABLED.with(|disabled| disabled.set(true));
+        let _restore = Restore;
+        f()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1852,7 +1988,7 @@ pub(crate) fn flatten_table(
     for (section_child_idx, child) in el.children.iter().enumerate() {
         let (child_el, child_role) = match child {
             DomNode::Element(child_el) => {
-                let (_, role) = table_child_role(
+                let role = table_child_role_only(
                     child_el,
                     style,
                     rules,
@@ -1937,7 +2073,7 @@ pub(crate) fn flatten_table(
                         let DomNode::Element(g) = gc else {
                             return None;
                         };
-                        let (_, role) = table_child_role(
+                        let role = table_child_role_only(
                             g,
                             &group_style,
                             rules,
@@ -2105,7 +2241,7 @@ pub(crate) fn flatten_table(
                                 let DomNode::Element(g) = gc else {
                                     return None;
                                 };
-                                let (_, role) = table_child_role(
+                                let role = table_child_role_only(
                                     g,
                                     &colgroup_basis_style,
                                     rules,
@@ -2303,6 +2439,7 @@ pub(crate) fn flatten_table(
         let mut spanning_widths: Vec<(usize, usize, f32, f32)> = Vec::new();
         let mut sizing_occupied: Vec<usize> = vec![0; num_cols];
         let mut sizing_section = None;
+        let mut sizing_row_groups = RowGroupStyle::default();
 
         for (sizing_row_idx, row) in rows.iter().enumerate() {
             let section_key = table_section_key(
@@ -2326,18 +2463,15 @@ pub(crate) fn flatten_table(
                     is_empty: false,
                 });
             }
-            let sizing_row_parent_style = row_section_elements[sizing_row_idx].map(|section_el| {
-                compute_column_style(
-                    section_el,
-                    style,
-                    rules,
-                    &table_ancestors,
-                    row_section_child_indices[sizing_row_idx],
-                    row_section_sibling_counts[sizing_row_idx],
-                )
-            });
+            let sizing_row_parent_style = sizing_row_groups.for_row(
+                row_section_elements[sizing_row_idx],
+                style,
+                rules,
+                &table_ancestors,
+                row_section_child_indices[sizing_row_idx],
+                row_section_sibling_counts[sizing_row_idx],
+            );
             let sizing_section_collapsed = sizing_row_parent_style
-                .as_ref()
                 .is_some_and(|section_style| section_style.visibility == Visibility::Collapse);
             let sizing_row_ctx = SelectorContext {
                 ancestors: &sizing_row_ancestors,
@@ -2348,12 +2482,12 @@ pub(crate) fn flatten_table(
                 is_empty: false,
             };
             let mut row_style =
-                anonymous_table_box_style(row, sizing_row_parent_style.as_ref().unwrap_or(style))
+                anonymous_table_box_style(row, sizing_row_parent_style.unwrap_or(style))
                     .unwrap_or_else(|| {
                         compute_style_with_context_with_font_metrics(
                             row.tag,
                             row.style_attr(),
-                            sizing_row_parent_style.as_ref().unwrap_or(style),
+                            sizing_row_parent_style.unwrap_or(style),
                             rules,
                             row.tag_name(),
                             &row_classes,
@@ -2748,6 +2882,7 @@ pub(crate) fn flatten_table(
     // Remember where this table's rows start so a table-level background/border
     // box can be inserted ahead of them once the total height is known.
     let table_output_start = output.len();
+    let mut row_groups = RowGroupStyle::default();
     for (row_idx, row) in rows.iter().enumerate() {
         let section_key = table_section_key(
             row_section_elements[row_idx],
@@ -2774,31 +2909,24 @@ pub(crate) fn flatten_table(
                 is_empty: false,
             });
         }
-        let row_parent_style = row_section_elements[row_idx].map(|section_el| {
-            compute_column_style(
-                section_el,
-                style,
-                rules,
-                &table_ancestors,
-                row_section_child_indices[row_idx],
-                row_section_sibling_counts[row_idx],
-            )
-        });
+        let row_parent_style = row_groups.for_row(
+            row_section_elements[row_idx],
+            style,
+            rules,
+            &table_ancestors,
+            row_section_child_indices[row_idx],
+            row_section_sibling_counts[row_idx],
+        );
         let section_collapsed = row_parent_style
-            .as_ref()
             .is_some_and(|section_style| section_style.visibility == Visibility::Collapse);
         let section_starts_here = row_section_indices[row_idx] == 0;
         let section_break_before = section_starts_here
-            && row_parent_style
-                .as_ref()
-                .is_some_and(|section_style| section_style.page_break_before);
+            && row_parent_style.is_some_and(|section_style| section_style.page_break_before);
         let section_break_side = row_parent_style
-            .as_ref()
             .map(|section_style| PageBreakSide::from(section_style.break_before))
             .unwrap_or_default();
-        let section_break_inside_avoid = row_parent_style
-            .as_ref()
-            .is_some_and(|section_style| section_style.break_inside_avoid);
+        let section_break_inside_avoid =
+            row_parent_style.is_some_and(|section_style| section_style.break_inside_avoid);
         let section_avoid_group = section_break_inside_avoid.then(|| {
             TableFragmentGroup::new(table_section_key(
                 row_section_elements[row_idx],
@@ -2813,28 +2941,27 @@ pub(crate) fn flatten_table(
             following_siblings: &[],
             is_empty: false,
         };
-        let mut row_style =
-            anonymous_table_box_style(row, row_parent_style.as_ref().unwrap_or(style))
-                .unwrap_or_else(|| {
-                    compute_style_with_context_with_font_metrics(
-                        row.tag,
-                        row.style_attr(),
-                        row_parent_style.as_ref().unwrap_or(style),
-                        rules,
-                        row.tag_name(),
-                        &row_classes,
-                        row.id(),
-                        &row.attributes,
-                        &row_selector_ctx,
-                        FontMetrics::new(fonts),
-                    )
-                });
+        let mut row_style = anonymous_table_box_style(row, row_parent_style.unwrap_or(style))
+            .unwrap_or_else(|| {
+                compute_style_with_context_with_font_metrics(
+                    row.tag,
+                    row.style_attr(),
+                    row_parent_style.unwrap_or(style),
+                    rules,
+                    row.tag_name(),
+                    &row_classes,
+                    row.id(),
+                    &row.attributes,
+                    &row_selector_ctx,
+                    FontMetrics::new(fonts),
+                )
+            });
         // `display: none` rows are removed from the table entirely.
         if row_style.display == Display::None {
             continue;
         }
         let row_border = LayoutBorder::from_computed(&row_style.border, row_style.color);
-        let row_group_border = row_parent_style.as_ref().map(|section_style| {
+        let row_group_border = row_parent_style.map(|section_style| {
             LayoutBorder::from_computed(&section_style.border, section_style.color)
         });
         if row_style.page_break_before || section_break_before {
@@ -3253,7 +3380,7 @@ pub(crate) fn flatten_table(
                 .find_map(|info| info.background_color);
             let bg = style_background_rgba(&cell_style)
                 .or_else(|| style_background_rgba(&row_style))
-                .or_else(|| row_parent_style.as_ref().and_then(style_background_rgba))
+                .or_else(|| row_parent_style.and_then(style_background_rgba))
                 .or(column_bg);
 
             // CSS Tables defines the row minimum from the cell's definite
@@ -5126,5 +5253,207 @@ mod nested_table_sizing_tests {
         assert_eq!(column_widths(&narrow), narrow_alone, "narrow after narrow");
         assert_eq!(column_widths(&wide), wide_alone, "wide after narrow");
         assert_eq!(column_widths(&narrow), narrow_alone, "narrow after wide");
+    }
+}
+
+#[cfg(test)]
+mod style_reuse_tests {
+    use super::*;
+    use crate::parser::css::parse_stylesheet;
+
+    fn elements(nodes: &[DomNode]) -> impl Iterator<Item = &ElementNode> {
+        nodes.iter().filter_map(|node| match node {
+            DomNode::Element(element) => Some(element),
+            DomNode::Text(_) => None,
+        })
+    }
+
+    /// The first element with `tag`, searching depth first.
+    fn find(nodes: &[DomNode], tag: HtmlTag) -> Option<&ElementNode> {
+        elements(nodes).find_map(|element| {
+            if element.tag == tag {
+                Some(element)
+            } else {
+                find(&element.children, tag)
+            }
+        })
+    }
+
+    /// The role the cheap path gives each element child of the first `parent`
+    /// element in `html`, next to the role the full style gives it.
+    fn roles(
+        html: &str,
+        parent: HtmlTag,
+        stylesheet: &str,
+    ) -> Vec<(Option<TableBoxRole>, Option<TableBoxRole>)> {
+        let parsed = crate::parser::html::parse_html(html).expect("valid fixture");
+        let parent = find(&parsed, parent).expect("parent element");
+        let rules = parse_stylesheet(stylesheet);
+        let parent_style = ComputedStyle::default();
+        let count = elements(&parent.children).count();
+        elements(&parent.children)
+            .enumerate()
+            .map(|(index, child)| {
+                let cheap = table_child_role_only(child, &parent_style, &rules, &[], index, count);
+                let full = table_child_role(child, &parent_style, &rules, &[], index, count).1;
+                (cheap, full)
+            })
+            .collect()
+    }
+
+    fn render(html: &str) -> Vec<u8> {
+        crate::HtmlConverter::new()
+            .convert(html)
+            .expect("fixture converts")
+    }
+
+    /// Renders `html` with style reuse on and off and asserts identical bytes.
+    /// Debug builds also check every reuse against a fresh computation.
+    fn assert_reuse_is_invisible(html: &str) {
+        let reused = render(html);
+        let recomputed = style_reuse::without(|| render(html));
+        assert!(reused == recomputed, "output changed with style reuse");
+    }
+
+    #[test]
+    fn table_tags_and_anonymous_boxes_fix_their_role() {
+        let parsed = crate::parser::html::parse_html(
+            "<table><caption>c</caption><colgroup><col></colgroup>\
+             <thead><tr><th>h</th></tr></thead><tbody><tr><td><div>d</div><span>s</span></td>\
+             </tr></tbody><tfoot><tr><td>f</td></tr></tfoot></table>",
+        )
+        .expect("valid fixture");
+        let cases = [
+            (HtmlTag::Table, Some(TableBoxRole::Table)),
+            (HtmlTag::Caption, Some(TableBoxRole::Caption)),
+            (HtmlTag::Colgroup, Some(TableBoxRole::ColumnGroup)),
+            (HtmlTag::Col, Some(TableBoxRole::Column)),
+            (HtmlTag::Thead, Some(TableBoxRole::HeaderGroup)),
+            (HtmlTag::Tbody, Some(TableBoxRole::RowGroup)),
+            (HtmlTag::Tfoot, Some(TableBoxRole::FooterGroup)),
+            (HtmlTag::Tr, Some(TableBoxRole::Row)),
+            (HtmlTag::Td, Some(TableBoxRole::Cell)),
+            (HtmlTag::Th, Some(TableBoxRole::Cell)),
+            (HtmlTag::Div, None),
+            (HtmlTag::Span, None),
+        ];
+        for (tag, expected) in cases {
+            let element = find(&parsed, tag).unwrap_or_else(|| panic!("{tag:?} in fixture"));
+            assert_eq!(table_box_role_from_element(element), expected, "{tag:?}");
+        }
+        for role in [TableBoxRole::Table, TableBoxRole::Row, TableBoxRole::Cell] {
+            let element = anonymous_table_box(role, Vec::new());
+            assert_eq!(table_box_role_from_element(&element), Some(role));
+        }
+    }
+
+    #[test]
+    fn cheap_role_matches_full_role_for_tags_whatever_their_display() {
+        let html = "<table><tr><td>a</td><th>b</th><td class=gone>c</td><td class=block>d</td>\
+                    </tr></table>";
+        let stylesheet = ".gone { display: none } .block { display: block }";
+        let roles = roles(html, HtmlTag::Tr, stylesheet);
+        assert_eq!(roles.len(), 4);
+        for (cheap, full) in roles {
+            assert_eq!(cheap, full);
+            assert_eq!(cheap, Some(TableBoxRole::Cell));
+        }
+    }
+
+    #[test]
+    fn cheap_role_reads_display_for_other_elements() {
+        // Without ancestors in the selector context, only selectors on the
+        // element itself (including its position) can match here.
+        let html = "<section><div class=cell>a</div><div class=row>b</div><span>c</span>\
+                    <div>d</div><div>e</div></section>";
+        let stylesheet = ".cell { display: table-cell } .row { display: table-row } \
+                          div:nth-child(4) { display: table-caption }";
+        let roles = roles(html, HtmlTag::Section, stylesheet);
+        for (cheap, full) in &roles {
+            assert_eq!(cheap, full);
+        }
+        let cheap: Vec<_> = roles.into_iter().map(|(cheap, _)| cheap).collect();
+        assert_eq!(
+            cheap,
+            [
+                Some(TableBoxRole::Cell),
+                Some(TableBoxRole::Row),
+                None,
+                Some(TableBoxRole::Caption),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn reuse_is_invisible_with_several_row_groups() {
+        assert_reuse_is_invisible(
+            "<style>thead { background: #eee } tbody.a { color: red } tbody.b { color: blue }
+                    tfoot { font-weight: bold }</style>
+             <table><thead><tr><th>h</th><th>h</th></tr></thead>
+             <tbody class=a><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></tbody>
+             <tbody class=b><tr><td>5</td><td>6</td></tr><tr><td>7</td><td>8</td></tr></tbody>
+             <tfoot><tr><td>f</td><td>f</td></tr></tfoot></table>",
+        );
+    }
+
+    #[test]
+    fn reuse_is_invisible_with_sibling_selectors() {
+        assert_reuse_is_invisible(
+            "<style>td + td { color: red } td:last-child { font-weight: bold }
+                    td:empty { background: #ccc } tr:nth-child(odd) { background: #f0f0f0 }
+                    tbody:first-child { font-style: italic }</style>
+             <table><tbody><tr><td>a</td><td></td><td>c</td></tr>
+             <tr><td>d</td><td>e</td><td></td></tr><tr><td></td><td>h</td><td>i</td></tr>
+             </tbody></table>",
+        );
+    }
+
+    #[test]
+    fn reuse_is_invisible_with_percentages_and_spans() {
+        assert_reuse_is_invisible(
+            "<style>table { width: 80% } td { padding: 2% }</style>
+             <table><tbody><tr><td style='width: 30%' rowspan=2>a</td><td colspan=2>b</td></tr>
+             <tr><td>c</td><td style='width: 25%'>d</td></tr>
+             <tr><td colspan=3><table><tr><td>nested</td><td>n</td></tr></table></td></tr>
+             </tbody></table>",
+        );
+    }
+
+    #[test]
+    fn reuse_is_invisible_with_hidden_and_collapsed_rows() {
+        for collapse in ["separate", "collapse"] {
+            assert_reuse_is_invisible(&format!(
+                "<style>table {{ border-collapse: {collapse} }} td {{ border: 1px solid }}
+                        .none {{ display: none }} .collapse {{ visibility: collapse }}</style>
+                 <table><tbody><tr><td>a</td><td>b</td></tr>
+                 <tr class=none><td>c</td><td>d</td></tr>
+                 <tr class=collapse><td>e</td><td>f</td></tr><tr><td>g</td><td>h</td></tr></tbody>
+                 <tbody class=collapse><tr><td>i</td><td>j</td></tr></tbody>
+                 <tbody><tr><td>k</td><td>l</td></tr></tbody></table>"
+            ));
+        }
+    }
+
+    #[test]
+    fn reuse_is_invisible_with_counters_generated_content_and_rtl() {
+        assert_reuse_is_invisible(
+            "<style>tbody { counter-reset: n } tr { counter-increment: n }
+                    td:first-child::before { content: counter(n) '. ' }
+                    table { direction: rtl; border-collapse: collapse }
+                    td { border: 2px solid; }</style>
+             <table><tbody><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></tbody>
+             <tbody><tr><td>e</td><td>f</td></tr></tbody></table>",
+        );
+    }
+
+    #[test]
+    fn reuse_is_invisible_with_css_tables() {
+        assert_reuse_is_invisible(
+            "<style>.t { display: table } .g { display: table-row-group; color: green }
+                    .r { display: table-row } .c { display: table-cell; padding: 4px }</style>
+             <div class=t><div class=g><div class=r><div class=c>a</div><div class=c>b</div></div>
+             <div class=r><div class=c>c</div><span>loose</span></div></div></div>",
+        );
     }
 }
