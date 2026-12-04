@@ -123,8 +123,8 @@ pub(crate) fn measure_text_width_with_shaping(
         return Some(width);
     }
     if let Some((_, font)) = resolve_custom_font(font_family, bold, italic, fonts) {
-        let shaped = shaped_width(text, font_size, font, shaping)?;
-        if shaped.all_glyphs_found {
+        let shaped = shape_text_with_font(text, font_size, font, shaping)?;
+        if shaped_has_no_missing_glyphs(&shaped) {
             return Some(shaped.width);
         }
     } else if crate::render::pdf::is_winansi_encodable(text) {
@@ -424,18 +424,18 @@ pub(crate) fn inline_boundary_kerning_advance(
     let right_text = right_char.to_string();
     let pair_text = format!("{left_text}{right_text}");
     let shaping = TextShaping::KERNING_ONLY;
-    let Some(left_width) =
-        shaped_width(&left_text, left.font_size, left_font, shaping).map(|shaped| shaped.width)
+    let Some(left_width) = shape_text_with_font(&left_text, left.font_size, left_font, shaping)
+        .map(|shaped| shaped.width)
     else {
         return 0.0;
     };
-    let Some(right_width) =
-        shaped_width(&right_text, right.font_size, right_font, shaping).map(|shaped| shaped.width)
+    let Some(right_width) = shape_text_with_font(&right_text, right.font_size, right_font, shaping)
+        .map(|shaped| shaped.width)
     else {
         return 0.0;
     };
-    let Some(pair_width) =
-        shaped_width(&pair_text, left.font_size, left_font, shaping).map(|shaped| shaped.width)
+    let Some(pair_width) = shape_text_with_font(&pair_text, left.font_size, left_font, shaping)
+        .map(|shaped| shaped.width)
     else {
         return 0.0;
     };
@@ -544,7 +544,8 @@ fn measure_text_width_by_font_face_ranges(
 
     let mut width = 0.0;
     for segment in split_text_by_font_face_ranges(text, name, bold, italic, fonts)? {
-        width += shaped_width(&segment.text, font_size, segment.font, shaping)?.width;
+        let shaped = shape_text_with_font(&segment.text, font_size, segment.font, shaping)?;
+        width += shaped.width;
     }
     Some(width)
 }
@@ -774,64 +775,6 @@ fn shape_text_with_font(
     Some(ShapedRun { glyphs, width })
 }
 
-/// What measuring needs from shaping a run
-struct ShapedWidth {
-    width: f32,
-    all_glyphs_found: bool,
-}
-
-/// The width of `text` shaped in `font`, and whether every glyph was found.
-///
-/// Equal to `shape_text_with_font(..).width` and a check that no glyph is
-/// missing, including declining (`None`) the same input, but without building
-/// each glyph's cluster text, which measuring does not need and which costs
-/// more than the arithmetic here.
-fn shaped_width(
-    text: &str,
-    font_size: f32,
-    font: &TtfFont,
-    shaping: TextShaping,
-) -> Option<ShapedWidth> {
-    if text.is_empty() {
-        return Some(ShapedWidth {
-            width: 0.0,
-            all_glyphs_found: true,
-        });
-    }
-    let (shaped, scale) = shape_glyph_buffer(
-        text,
-        font_size,
-        font,
-        shaping,
-        TextShapingDirection::Horizontal,
-    )?;
-    let infos = shaped.glyph_infos();
-    let positions = shaped.glyph_positions();
-    if infos.len() != positions.len() {
-        return None;
-    }
-    let mut width = crate::layout::units::InlineLayoutUnit::default();
-    let mut all_glyphs_found = true;
-    for (info, position) in infos.iter().zip(positions) {
-        // The checks `shape_text_glyphs` makes: a 16-bit glyph id, and a cluster
-        // on a character boundary (else it cannot slice the cluster's text)
-        let glyph_id = u16::try_from(info.glyph_id).ok()?;
-        if !text.is_char_boundary(usize::try_from(info.cluster).ok()?) {
-            return None;
-        }
-        all_glyphs_found &= glyph_id != 0;
-        width = width
-            + crate::layout::units::InlineLayoutUnit::from_points(resolve_shaped_position(
-                position.x_advance,
-                scale,
-            ));
-    }
-    Some(ShapedWidth {
-        width: width.to_points(),
-        all_glyphs_found,
-    })
-}
-
 fn shape_vertical_text_with_font(
     text: &str,
     font_size: f32,
@@ -855,55 +798,6 @@ enum TextShapingDirection {
     Vertical,
 }
 
-/// Runs rustybuzz over `text`; returns the glyphs and the font-unit-to-point
-/// scale. Callers decide how much per-glyph detail to derive from them.
-fn shape_glyph_buffer(
-    text: &str,
-    font_size: f32,
-    font: &TtfFont,
-    shaping: TextShaping,
-    direction: TextShapingDirection,
-) -> Option<(rustybuzz::GlyphBuffer, f32)> {
-    let shaping_face = font.shaping.as_ref()?;
-    let face = shaping_face.face();
-    let scale = font.adjusted_font_size(font_size) / (face.units_per_em() as f32).max(1.0);
-
-    let mut buffer = rustybuzz::UnicodeBuffer::new();
-    buffer.push_str(text);
-    buffer.guess_segment_properties();
-    if matches!(direction, TextShapingDirection::Vertical) {
-        // HarfBuzz/Rustybuzz enables vertical OpenType features for TTB. This
-        // also obtains per-glyph vertical advances and origins from `vmtx` and
-        // `VORG` rather than approximating them with horizontal metrics.
-        buffer.set_direction(rustybuzz::Direction::TopToBottom);
-    }
-
-    let mut features = Vec::new();
-    if !shaping.ligatures {
-        // `font-feature-settings: "liga" 0` (css-fonts-3 §6.4): turn off
-        // standard and contextual ligatures while leaving pair positioning to
-        // the independently-controlled `font-kerning` property.
-        features.extend([
-            rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"liga"), 0, ..),
-            rustybuzz::Feature::new(rustybuzz::ttf_parser::Tag::from_bytes(b"clig"), 0, ..),
-        ]);
-    }
-    if !shaping.kerning {
-        features.push(rustybuzz::Feature::new(
-            rustybuzz::ttf_parser::Tag::from_bytes(b"kern"),
-            0,
-            ..,
-        ));
-    }
-
-    Some((shaping_face.shape(&features, buffer), scale))
-}
-
-/// Rounds a shaped advance or offset the way every shaped glyph stores it
-fn resolve_shaped_position(position: i32, scale: f32) -> f32 {
-    crate::layout::units::TextRunLayoutUnit::from_points(position as f32 * scale).to_points()
-}
-
 fn shape_text_glyphs(
     text: &str,
     font_size: f32,
@@ -914,9 +808,39 @@ fn shape_text_glyphs(
     if text.is_empty() {
         return Some(Vec::new());
     }
-    let (shaped, scale) = shape_glyph_buffer(text, font_size, font, shaping, direction)?;
-    let infos = shaped.glyph_infos();
-    let positions = shaped.glyph_positions();
+
+    let face = font.shaping.as_ref()?.font();
+    let scale = font.adjusted_font_size(font_size) / (face.units_per_em() as f32).max(1.0);
+
+    let mut buffer = harfrust::Buffer::new();
+    buffer.push_str(text);
+    buffer.guess_segment_properties();
+    if matches!(direction, TextShapingDirection::Vertical) {
+        // HarfBuzz/harfrust enables vertical OpenType features for TTB. This
+        // also obtains per-glyph vertical advances and origins from `vmtx` and
+        // `VORG` rather than approximating them with horizontal metrics.
+        buffer.set_direction(harfrust::Direction::TopToBottom);
+    }
+
+    let mut features = Vec::new();
+    if !shaping.ligatures {
+        // `font-feature-settings: "liga" 0` (css-fonts-3 §6.4): turn off
+        // standard and contextual ligatures while leaving pair positioning to
+        // the independently-controlled `font-kerning` property.
+        features.extend([
+            harfrust::Feature::new(harfrust::Tag::new(b"liga"), 0, ..),
+            harfrust::Feature::new(harfrust::Tag::new(b"clig"), 0, ..),
+        ]);
+    }
+    if !shaping.kerning {
+        features.push(harfrust::Feature::new(harfrust::Tag::new(b"kern"), 0, ..));
+    }
+
+    let shaper = harfrust::ShaperFont::new(face);
+    let options = harfrust::ShapeOptions::new().features(&features);
+    harfrust::shape(&shaper, &mut buffer, options).ok()?;
+    let infos = buffer.glyph_infos();
+    let positions = buffer.glyph_positions();
     if infos.len() != positions.len() {
         return None;
     }
@@ -925,7 +849,9 @@ fn shape_text_glyphs(
         .map(|info| usize::try_from(info.cluster).ok())
         .collect::<Option<Vec<_>>>()?;
     let cluster_unicode = glyph_cluster_unicode(text, &clusters)?;
-    let resolve_position = |position: i32| resolve_shaped_position(position, scale);
+    let resolve_position = |position: i32| {
+        crate::layout::units::TextRunLayoutUnit::from_points(position as f32 * scale).to_points()
+    };
 
     infos
         .iter()
@@ -977,7 +903,7 @@ mod tests {
     use super::{
         ShapedGlyph, ShapedRun, custom_font_line_height, glyph_cluster_unicode,
         inline_boundary_kerning_advance, measure_text_width, resolve_custom_font, shape_text_run,
-        shape_text_with_font, shape_vertical_text_with_font, shaped_width,
+        shape_text_with_font, shape_vertical_text_with_font,
     };
     use crate::layout::engine::{TextRun, TextShaping};
     use crate::style::computed::FontFamily;
@@ -1027,40 +953,6 @@ mod tests {
         let run = shape_text_with_font("", 12.0, &font, TextShaping::default()).unwrap();
         assert_eq!(run.width, 0.0);
         assert!(run.glyphs.is_empty());
-    }
-
-    #[test]
-    fn shaped_width_matches_full_shaping() {
-        let fonts = parity_sans_fonts();
-        let (_, font) = resolve_custom_font(
-            &FontFamily::Custom("ParitySans".to_string()),
-            false,
-            false,
-            &fonts,
-        )
-        .expect("ParitySans must resolve");
-        for shaping in [TextShaping::default(), TextShaping::KERNING_ONLY] {
-            for text in [
-                "",
-                "AgBb",
-                "fi ffl Wave AV To",
-                "x",
-                "日本語 mixed",
-                "e\u{301}",
-            ] {
-                let full = shape_text_with_font(text, 11.5, font, shaping);
-                let fast = shaped_width(text, 11.5, font, shaping);
-                assert_eq!(full.is_some(), fast.is_some(), "{text:?}");
-                if let (Some(full), Some(fast)) = (full, fast) {
-                    assert_eq!(full.width, fast.width, "{text:?}");
-                    assert_eq!(
-                        full.glyphs.iter().all(|g| g.glyph_id != 0),
-                        fast.all_glyphs_found,
-                        "{text:?}"
-                    );
-                }
-            }
-        }
     }
 
     #[test]
@@ -1332,7 +1224,7 @@ mod tests {
 
     #[test]
     fn shape_text_with_font_returns_none_for_invalid_font_data() {
-        let font = make_stub_font(); // data is Vec::new(), rustybuzz can't parse it
+        let font = make_stub_font(); // data is Vec::new(), harfrust can't parse it
         assert!(shape_text_with_font("hello", 12.0, &font, TextShaping::default()).is_none());
     }
 
