@@ -1,7 +1,7 @@
 use crate::layout::engine::{TextRun, TextShaping};
 use crate::parser::ttf::{FontVerticalMetricSet, FontVerticalMetrics, TtfFont};
 use crate::style::computed::FontFamily;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 mod default_ignorable;
 mod run_coalescing;
@@ -871,29 +871,27 @@ fn shape_text_glyphs(
         .collect()
 }
 
+/// The UTF-16 text of each glyph's cluster, for the ToUnicode CMap.
+///
+/// The first glyph of a cluster carries the cluster's text; later glyphs of the
+/// same cluster get an empty entry. `None` if a cluster is not a character
+/// boundary inside `text`. Called for every painted run, so it avoids hashing:
+/// the sorted cluster starts give each cluster's end by binary search.
 fn glyph_cluster_unicode(text: &str, clusters: &[usize]) -> Option<Vec<Vec<u16>>> {
-    let mut cluster_starts = clusters.to_vec();
-    cluster_starts.push(text.len());
-    cluster_starts.sort_unstable();
-    cluster_starts.dedup();
-
-    let mut cluster_text = HashMap::with_capacity(cluster_starts.len());
-    for window in cluster_starts.windows(2) {
-        let start = window[0];
-        let end = window[1];
-        let slice = text.get(start..end)?;
-        cluster_text.insert(start, slice.encode_utf16().collect());
-    }
-
-    let mut seen_clusters = HashSet::with_capacity(clusters.len());
+    let mut starts = clusters.to_vec();
+    starts.push(text.len());
+    starts.sort_unstable();
+    starts.dedup();
+    let mut seen = vec![false; starts.len()];
     clusters
         .iter()
-        .map(|cluster| {
-            if seen_clusters.insert(*cluster) {
-                cluster_text.get(cluster).cloned()
-            } else {
-                Some(Vec::new())
+        .map(|&cluster| {
+            let i = starts.binary_search(&cluster).ok()?;
+            if std::mem::replace(&mut seen[i], true) {
+                return Some(Vec::new());
             }
+            let end = *starts.get(i + 1)?;
+            Some(text.get(cluster..end)?.encode_utf16().collect())
         })
         .collect()
 }
@@ -919,6 +917,41 @@ mod tests {
     fn glyph_cluster_unicode_handles_reordered_clusters() {
         let unicode = glyph_cluster_unicode("ab", &[1, 0]).unwrap();
         assert_eq!(unicode, vec![vec![0x0062], vec![0x0061]]);
+    }
+
+    #[test]
+    fn glyph_cluster_unicode_spans_to_the_next_cluster_start() {
+        // "ffi" ligature on clusters 0 and 3: the first glyph covers "ffi"
+        let unicode = glyph_cluster_unicode("ffix", &[0, 3]).unwrap();
+        assert_eq!(unicode, vec![vec![0x66, 0x66, 0x69], vec![0x78]]);
+    }
+
+    #[test]
+    fn glyph_cluster_unicode_emits_text_once_for_non_adjacent_repeats() {
+        // A cluster split around a reordered glyph still emits its text once
+        let unicode = glyph_cluster_unicode("ab", &[0, 1, 0]).unwrap();
+        assert_eq!(unicode, vec![vec![0x61], vec![0x62], Vec::new()]);
+    }
+
+    #[test]
+    fn glyph_cluster_unicode_encodes_multibyte_and_astral_text() {
+        // 'é' is 2 UTF-8 bytes; U+1F600 is 4 bytes and a UTF-16 surrogate pair
+        let unicode = glyph_cluster_unicode("é😀", &[0, 2]).unwrap();
+        assert_eq!(unicode, vec![vec![0x00E9], vec![0xD83D, 0xDE00]]);
+    }
+
+    #[test]
+    fn glyph_cluster_unicode_rejects_invalid_clusters() {
+        // Not a character boundary (inside 'é')
+        assert_eq!(glyph_cluster_unicode("é", &[1]), None);
+        // At or past the end of the text
+        assert_eq!(glyph_cluster_unicode("ab", &[0, 2]), None);
+        assert_eq!(glyph_cluster_unicode("ab", &[5]), None);
+    }
+
+    #[test]
+    fn glyph_cluster_unicode_handles_no_glyphs() {
+        assert_eq!(glyph_cluster_unicode("ab", &[]), Some(Vec::new()));
     }
 
     // --- shape_text_with_font ---
