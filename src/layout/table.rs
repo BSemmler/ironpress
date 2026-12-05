@@ -962,8 +962,8 @@ impl RowGroupStyle {
             #[cfg(debug_assertions)]
             if let Some((_, _, style)) = &self.current {
                 debug_assert_eq!(
-                    format!("{style:?}"),
-                    format!("{:?}", compute()),
+                    style_fingerprint(style),
+                    style_fingerprint(&compute()),
                     "reused row group style"
                 );
             }
@@ -972,6 +972,18 @@ impl RowGroupStyle {
         }
         self.current.as_ref().map(|(_, _, style)| style)
     }
+}
+
+/// A printout of `style` for the debug check that a reused style equals a fresh
+/// one. Custom properties are printed sorted: a `HashMap` prints its entries in
+/// an order that depends on its hash seed and history, not only its contents.
+#[cfg(debug_assertions)]
+fn style_fingerprint(style: &ComputedStyle) -> String {
+    let mut variables: Vec<_> = style.custom_properties.iter().collect();
+    variables.sort_unstable();
+    let mut rest = style.clone();
+    rest.custom_properties = HashMap::new();
+    format!("{rest:?} {variables:?}")
 }
 
 /// A switch for tests to turn style reuse off, so they can compare output with
@@ -5313,6 +5325,25 @@ mod style_reuse_tests {
         let reused = render(html);
         let recomputed = style_reuse::without(|| render(html));
         assert!(reused == recomputed, "output changed with style reuse");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn style_fingerprint_ignores_custom_property_order() {
+        let names: Vec<String> = (0..64).map(|i| format!("--v{i}")).collect();
+        // Each default style has its own fresh map: a different hash seed.
+        let mut forward = ComputedStyle::default();
+        let mut backward = ComputedStyle::default();
+        for name in &names {
+            forward.custom_properties.insert(name.clone(), "1".into());
+        }
+        for name in names.iter().rev() {
+            backward.custom_properties.insert(name.clone(), "1".into());
+        }
+        assert_eq!(style_fingerprint(&forward), style_fingerprint(&backward));
+
+        backward.custom_properties.insert("--v0".into(), "2".into());
+        assert_ne!(style_fingerprint(&forward), style_fingerprint(&backward));
     }
 
     #[test]
